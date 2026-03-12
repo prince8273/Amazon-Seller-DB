@@ -1,15 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
-import sqlite3
 import os
 from datetime import datetime
+from sqlalchemy import text
 from src.services.auth_service import get_current_user
+from src.database import SessionLocal
 
 router = APIRouter()
-
-# Database path
-DB_PATH = os.getenv("DB_PATH", "seller_database.db")
 
 # OpenAI configuration (you'll need to set OPENAI_API_KEY env variable)
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -28,10 +26,8 @@ class QueryResponse(BaseModel):
     timestamp: str
 
 def get_db_connection():
-    """Get database connection"""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    """Get database session (works with both SQLite and PostgreSQL)"""
+    return SessionLocal()
 
 def analyze_query_intent(query: str) -> Dict[str, Any]:
     """
@@ -80,206 +76,215 @@ def analyze_query_intent(query: str) -> Dict[str, Any]:
 
 def execute_sales_analysis(tenant_id: str, query: str) -> Dict[str, Any]:
     """Execute sales analysis agent"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    db = get_db_connection()
     
-    # Get top selling products
-    cursor.execute("""
-        SELECT 
-            p.id,
-            p.name,
-            p.sku,
-            p.category,
-            p.price,
-            SUM(sr.quantity) as total_sold,
-            SUM(sr.revenue) as total_revenue,
-            COUNT(DISTINCT sr.date) as days_sold
-        FROM sales_records sr
-        JOIN products p ON sr.product_id = p.id
-        WHERE sr.tenant_id = ?
-        GROUP BY sr.product_id, p.id, p.name, p.sku, p.category, p.price
-        ORDER BY total_sold DESC
-        LIMIT 10
-    """, (tenant_id,))
-    
-    products = []
-    for row in cursor.fetchall():
-        products.append({
-            "id": row["id"],
-            "name": row["name"],
-            "sku": row["sku"],
-            "category": row["category"],
-            "price": float(row["price"]),
-            "total_sold": row["total_sold"],
-            "total_revenue": float(row["total_revenue"]),
-            "days_sold": row["days_sold"],
-            "avg_daily_sales": round(row["total_sold"] / max(row["days_sold"], 1), 2)
-        })
-    
-    conn.close()
-    
-    return {
-        "top_products": products,
-        "total_products_analyzed": len(products)
-    }
+    try:
+        # Get top selling products
+        result = db.execute(text("""
+            SELECT 
+                p.id,
+                p.name,
+                p.sku,
+                p.category,
+                p.price,
+                SUM(sr.quantity) as total_sold,
+                SUM(sr.revenue) as total_revenue,
+                COUNT(DISTINCT sr.date) as days_sold
+            FROM sales_records sr
+            JOIN products p ON sr.product_id = p.id
+            WHERE sr.tenant_id = :tenant_id
+            GROUP BY sr.product_id, p.id, p.name, p.sku, p.category, p.price
+            ORDER BY total_sold DESC
+            LIMIT 10
+        """), {"tenant_id": tenant_id})
+        
+        products = []
+        for row in result:
+            products.append({
+                "id": row.id,
+                "name": row.name,
+                "sku": row.sku,
+                "category": row.category,
+                "price": float(row.price),
+                "total_sold": int(row.total_sold),
+                "total_revenue": float(row.total_revenue),
+                "days_sold": int(row.days_sold),
+                "avg_daily_sales": round(int(row.total_sold) / max(int(row.days_sold), 1), 2)
+            })
+        
+        return {
+            "top_products": products,
+            "total_products_analyzed": len(products)
+        }
+    finally:
+        db.close()
 
 def execute_sentiment_analysis(tenant_id: str, product_ids: List[str]) -> Dict[str, Any]:
     """Execute sentiment analysis agent"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    db = get_db_connection()
     
-    if not product_ids:
-        return {"sentiment_summary": {}, "reviews_analyzed": 0}
-    
-    placeholders = ",".join(["?" for _ in product_ids])
-    cursor.execute(f"""
-        SELECT 
-            product_id,
-            sentiment,
-            AVG(rating) as avg_rating,
-            COUNT(*) as review_count
-        FROM reviews
-        WHERE tenant_id = ? AND product_id IN ({placeholders})
-        GROUP BY product_id, sentiment
-    """, [tenant_id] + product_ids)
-    
-    sentiment_data = {}
-    for row in cursor.fetchall():
-        pid = row["product_id"]
-        if pid not in sentiment_data:
-            sentiment_data[pid] = {
-                "positive": 0,
-                "negative": 0,
-                "neutral": 0,
-                "avg_rating": 0,
-                "total_reviews": 0
-            }
+    try:
+        if not product_ids:
+            return {"sentiment_summary": {}, "reviews_analyzed": 0}
         
-        sentiment_data[pid][row["sentiment"]] = row["review_count"]
-        sentiment_data[pid]["avg_rating"] = round(row["avg_rating"], 2)
-        sentiment_data[pid]["total_reviews"] += row["review_count"]
-    
-    conn.close()
-    
-    return {
-        "sentiment_by_product": sentiment_data,
-        "reviews_analyzed": sum(data["total_reviews"] for data in sentiment_data.values())
-    }
+        placeholders = ",".join([f":pid{i}" for i in range(len(product_ids))])
+        params = {"tenant_id": tenant_id}
+        params.update({f"pid{i}": pid for i, pid in enumerate(product_ids)})
+        
+        result = db.execute(text(f"""
+            SELECT 
+                product_id,
+                sentiment,
+                AVG(rating) as avg_rating,
+                COUNT(*) as review_count
+            FROM reviews
+            WHERE tenant_id = :tenant_id AND product_id IN ({placeholders})
+            GROUP BY product_id, sentiment
+        """), params)
+        
+        sentiment_data = {}
+        for row in result:
+            pid = row.product_id
+            if pid not in sentiment_data:
+                sentiment_data[pid] = {
+                    "positive": 0,
+                    "negative": 0,
+                    "neutral": 0,
+                    "avg_rating": 0,
+                    "total_reviews": 0
+                }
+            
+            sentiment_data[pid][row.sentiment] = int(row.review_count)
+            sentiment_data[pid]["avg_rating"] = round(float(row.avg_rating), 2)
+            sentiment_data[pid]["total_reviews"] += int(row.review_count)
+        
+        return {
+            "sentiment_by_product": sentiment_data,
+            "reviews_analyzed": sum(data["total_reviews"] for data in sentiment_data.values())
+        }
+    finally:
+        db.close()
 
 def execute_pricing_analysis(tenant_id: str, product_ids: List[str]) -> Dict[str, Any]:
     """Execute pricing analysis agent"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    db = get_db_connection()
     
-    if not product_ids:
-        return {"pricing_recommendations": [], "total_analyzed": 0}
-    
-    placeholders = ",".join(["?" for _ in product_ids])
-    cursor.execute(f"""
-        SELECT 
-            product_id,
-            recommended_price,
-            current_price,
-            reason,
-            confidence_score
-        FROM pricing_recommendations
-        WHERE tenant_id = ? AND product_id IN ({placeholders})
-        ORDER BY confidence_score DESC
-        LIMIT 10
-    """, [tenant_id] + product_ids)
-    
-    recommendations = []
-    for row in cursor.fetchall():
-        recommendations.append({
-            "product_id": row["product_id"],
-            "current_price": float(row["current_price"]),
-            "recommended_price": float(row["recommended_price"]),
-            "reason": row["reason"],
-            "confidence": float(row["confidence_score"])
-        })
-    
-    conn.close()
-    
-    return {
-        "pricing_recommendations": recommendations,
-        "total_analyzed": len(recommendations)
-    }
+    try:
+        if not product_ids:
+            return {"pricing_recommendations": [], "total_analyzed": 0}
+        
+        placeholders = ",".join([f":pid{i}" for i in range(len(product_ids))])
+        params = {"tenant_id": tenant_id}
+        params.update({f"pid{i}": pid for i, pid in enumerate(product_ids)})
+        
+        result = db.execute(text(f"""
+            SELECT 
+                product_id,
+                recommended_price,
+                current_price,
+                reason,
+                confidence_score
+            FROM pricing_recommendations
+            WHERE tenant_id = :tenant_id AND product_id IN ({placeholders})
+            ORDER BY confidence_score DESC
+            LIMIT 10
+        """), params)
+        
+        recommendations = []
+        for row in result:
+            recommendations.append({
+                "product_id": row.product_id,
+                "current_price": float(row.current_price),
+                "recommended_price": float(row.recommended_price),
+                "reason": row.reason,
+                "confidence": float(row.confidence_score)
+            })
+        
+        return {
+            "pricing_recommendations": recommendations,
+            "total_analyzed": len(recommendations)
+        }
+    finally:
+        db.close()
 
 def execute_inventory_analysis(tenant_id: str) -> Dict[str, Any]:
     """Execute inventory analysis agent"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    db = get_db_connection()
     
-    cursor.execute("""
-        SELECT 
-            p.id,
-            p.name,
-            p.sku,
-            p.inventory_level,
-            p.category
-        FROM products p
-        WHERE p.tenant_id = ?
-        ORDER BY p.inventory_level ASC
-        LIMIT 20
-    """, (tenant_id,))
-    
-    inventory_status = []
-    for row in cursor.fetchall():
-        status = "critical" if row["inventory_level"] < 10 else "low" if row["inventory_level"] < 50 else "normal"
-        inventory_status.append({
-            "id": row["id"],
-            "name": row["name"],
-            "sku": row["sku"],
-            "inventory_level": row["inventory_level"],
-            "category": row["category"],
-            "status": status
-        })
-    
-    conn.close()
-    
-    return {
-        "inventory_status": inventory_status,
-        "total_products": len(inventory_status)
-    }
+    try:
+        result = db.execute(text("""
+            SELECT 
+                p.id,
+                p.name,
+                p.sku,
+                p.inventory_level,
+                p.category
+            FROM products p
+            WHERE p.tenant_id = :tenant_id
+            ORDER BY p.inventory_level ASC
+            LIMIT 20
+        """), {"tenant_id": tenant_id})
+        
+        inventory_status = []
+        for row in result:
+            status = "critical" if row.inventory_level < 10 else "low" if row.inventory_level < 50 else "normal"
+            inventory_status.append({
+                "id": row.id,
+                "name": row.name,
+                "sku": row.sku,
+                "inventory_level": int(row.inventory_level),
+                "category": row.category,
+                "status": status
+            })
+        
+        return {
+            "inventory_status": inventory_status,
+            "total_products": len(inventory_status)
+        }
+    finally:
+        db.close()
 
 def execute_forecast_analysis(tenant_id: str, product_ids: List[str]) -> Dict[str, Any]:
     """Execute demand forecast analysis agent"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    db = get_db_connection()
     
-    if not product_ids:
-        return {"forecasts": [], "total_forecasted": 0}
-    
-    placeholders = ",".join(["?" for _ in product_ids])
-    cursor.execute(f"""
-        SELECT 
-            product_id,
-            forecast_date,
-            predicted_quantity,
-            confidence_interval_lower,
-            confidence_interval_upper
-        FROM forecast_data
-        WHERE tenant_id = ? AND product_id IN ({placeholders})
-        ORDER BY forecast_date DESC
-        LIMIT 30
-    """, [tenant_id] + product_ids)
-    
-    forecasts = []
-    for row in cursor.fetchall():
-        forecasts.append({
-            "product_id": row["product_id"],
-            "forecast_date": row["forecast_date"],
-            "predicted_quantity": row["predicted_quantity"],
-            "confidence_lower": row["confidence_interval_lower"],
-            "confidence_upper": row["confidence_interval_upper"]
-        })
-    
-    conn.close()
-    
-    return {
-        "forecasts": forecasts,
-        "total_forecasted": len(forecasts)
-    }
+    try:
+        if not product_ids:
+            return {"forecasts": [], "total_forecasted": 0}
+        
+        placeholders = ",".join([f":pid{i}" for i in range(len(product_ids))])
+        params = {"tenant_id": tenant_id}
+        params.update({f"pid{i}": pid for i, pid in enumerate(product_ids)})
+        
+        result = db.execute(text(f"""
+            SELECT 
+                product_id,
+                forecast_date,
+                predicted_quantity,
+                confidence_interval_lower,
+                confidence_interval_upper
+            FROM forecast_data
+            WHERE tenant_id = :tenant_id AND product_id IN ({placeholders})
+            ORDER BY forecast_date DESC
+            LIMIT 30
+        """), params)
+        
+        forecasts = []
+        for row in result:
+            forecasts.append({
+                "product_id": row.product_id,
+                "forecast_date": str(row.forecast_date),
+                "predicted_quantity": int(row.predicted_quantity),
+                "confidence_lower": int(row.confidence_interval_lower),
+                "confidence_upper": int(row.confidence_interval_upper)
+            })
+        
+        return {
+            "forecasts": forecasts,
+            "total_forecasted": len(forecasts)
+        }
+    finally:
+        db.close()
 
 def generate_natural_language_response(query: str, intent: str, results: Dict[str, Any]) -> str:
     """
@@ -369,14 +374,20 @@ async def execute_query(
     
     # Save to query history
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO query_history (tenant_id, query_text, intent, agents_used, execution_time_ms)
-            VALUES (?, ?, ?, ?, ?)
-        """, (tenant_id, query_request.query, intent, ",".join(agents), execution_time))
-        conn.commit()
-        conn.close()
+        db = get_db_connection()
+        db.execute(text("""
+            INSERT INTO query_history (id, tenant_id, query_text, intent, agents_used, execution_time_ms)
+            VALUES (:id, :tenant_id, :query_text, :intent, :agents_used, :execution_time_ms)
+        """), {
+            "id": f"query-{datetime.now().timestamp()}",
+            "tenant_id": tenant_id,
+            "query_text": query_request.query,
+            "intent": intent,
+            "agents_used": ",".join(agents),
+            "execution_time_ms": execution_time
+        })
+        db.commit()
+        db.close()
     except Exception as e:
         print(f"Failed to save query history: {e}")
     
@@ -400,27 +411,27 @@ async def get_query_history(
     if not tenant_id:
         raise HTTPException(status_code=400, detail="Tenant ID not found")
     
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    db = get_db_connection()
     
-    cursor.execute("""
-        SELECT query_text, intent, agents_used, execution_time_ms, created_at
-        FROM query_history
-        WHERE tenant_id = ?
-        ORDER BY created_at DESC
-        LIMIT ?
-    """, (tenant_id, limit))
-    
-    history = []
-    for row in cursor.fetchall():
-        history.append({
-            "query": row["query_text"],
-            "intent": row["intent"],
-            "agents_used": row["agents_used"].split(",") if row["agents_used"] else [],
-            "execution_time_ms": row["execution_time_ms"],
-            "timestamp": row["created_at"]
-        })
-    
-    conn.close()
-    
-    return {"history": history, "total": len(history)}
+    try:
+        result = db.execute(text("""
+            SELECT query_text, intent, agents_used, execution_time_ms, created_at
+            FROM query_history
+            WHERE tenant_id = :tenant_id
+            ORDER BY created_at DESC
+            LIMIT :limit
+        """), {"tenant_id": tenant_id, "limit": limit})
+        
+        history = []
+        for row in result:
+            history.append({
+                "query": row.query_text,
+                "intent": row.intent,
+                "agents_used": row.agents_used.split(",") if row.agents_used else [],
+                "execution_time_ms": int(row.execution_time_ms),
+                "timestamp": str(row.created_at)
+            })
+        
+        return {"history": history, "total": len(history)}
+    finally:
+        db.close()
